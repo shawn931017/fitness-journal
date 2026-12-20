@@ -45,6 +45,13 @@
     </ol>
   </div>
   {% else %}
-  <p class="muted">這天沒有訓練紀錄。</p>
+  <p class="muted">{% if rest %}<span class="tag rest-tag">休息日</span> 這天刻意休息，沒有訓練。{% else %}這天沒有訓練紀錄。{% endif %}</p>
+  {% if not partial and can_rest %}
+  <form method="post" action="{{ url_for('toggle_rest', day=ds) }}">
+    <input type="hidden" name="on" value="{{ '0' if rest else '1' }}">
+    <input type="hidden" name="next" value="{{ url_for('day_view', day=ds) }}">
+    <button class="btn btn-small" type="submit">{{ '取消休息日' if rest else '標成休息日' }}</button>
+  </form>
+  {% endif %}
   {% endfor %}
 </div>

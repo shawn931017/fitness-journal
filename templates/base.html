@@ -26,6 +26,22 @@
     {% block content %}{% endblock %}
   </main>
 
+  {% if me %}
+  {# 組間休息倒數：存完一組自動開始，換頁也會接著倒數（時間存在手機上） #}
+  <div id="rest-timer" class="rest-timer" hidden>
+    <div class="rt-main">
+      <span class="rt-label">組間休息<small class="rt-def"></small></span>
+      <b class="rt-time" role="timer">1:30</b>
+    </div>
+    <div class="rt-btns">
+      <button type="button" data-rest="-15" aria-label="少 15 秒">−15</button>
+      <button type="button" data-rest="15" aria-label="多 15 秒">+15</button>
+      <button type="button" data-rest="stop">結束</button>
+    </div>
+    <div class="rt-bar" aria-hidden="true"><i></i></div>
+  </div>
+  {% endif %}
+
   {% block nav %}
   {% set ep = request.endpoint or '' %}
   <nav class="tabbar" aria-label="主要功能">

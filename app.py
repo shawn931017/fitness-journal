@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import click
-from flask import (Flask, Response, abort, flash, jsonify, redirect, render_template, request,
+from flask import (Flask, Response, abort, flash, g, jsonify, redirect, render_template, request,
                    session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -31,7 +31,7 @@ import nutrition
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TZ = ZoneInfo(os.environ.get("FJ_TIMEZONE", "Asia/Taipei"))
 WEEKDAYS = "一二三四五六日"
-ASSET_VERSION = "9"
+ASSET_VERSION = "16"
 
 app = Flask(__name__, instance_path=os.path.join(BASE_DIR, "instance"))
 os.makedirs(app.instance_path, exist_ok=True)
@@ -123,6 +123,18 @@ def month_day_weekday(value):
     return f"{d.month}/{d.day}（{WEEKDAYS[d.weekday()]}）"
 
 
+@app.template_filter("md")
+def month_day(value):
+    d = value if isinstance(value, date) else parse_day(value)
+    return f"{d.month}/{d.day}" if d else value
+
+
+@app.template_filter("wd")
+def weekday_char(value):
+    d = value if isinstance(value, date) else parse_day(value)
+    return WEEKDAYS[d.weekday()] if d else ""
+
+
 @app.template_filter("ago")
 def days_ago(value):
     d = value if isinstance(value, date) else parse_day(value)
@@ -135,9 +147,10 @@ def days_ago(value):
 @app.context_processor
 def inject_globals():
     has_demo = False
-    if session.get("auth"):
+    if g.get("user_id"):
         has_demo = db.has_demo_data()
-    return {"today_str": today().isoformat(), "has_demo": has_demo, "asset_v": ASSET_VERSION}
+    return {"today_str": today().isoformat(), "has_demo": has_demo, "asset_v": ASSET_VERSION,
+            "me": g.get("user")}
 
 
 # ================================================================ 登入保護
@@ -145,11 +158,21 @@ def inject_globals():
 PUBLIC_ENDPOINTS = {"login", "static", "manifest", "plotly_js"}
 
 
+def _session_version(user):
+    """密碼的一小段指紋：改密碼或刪帳號後，其他裝置上的舊登入就失效。"""
+    return user["password_hash"][-16:]
+
+
 @app.before_request
 def require_login():
+    user = db.get_user(session.get("uid")) if session.get("uid") else None
+    if user and session.get("ver") == _session_version(user):
+        g.user, g.user_id = user, user["id"]
+    elif session:
+        session.clear()  # 舊版的單人登入、已刪除的帳號、改過密碼 → 請重新登入
     if request.endpoint is None or request.endpoint in PUBLIC_ENDPOINTS:
         return None
-    if session.get("auth"):
+    if g.get("user_id"):
         return None
     if is_fetch():
         return jsonify(ok=False, error="登入已失效，請重新整理頁面後再登入。"), 401
@@ -157,21 +180,75 @@ def require_login():
     return redirect(url_for("login", next=nxt))
 
 
+LOGIN_MAX_FAILS = 5         # 15 分鐘內連錯 5 次……
+LOGIN_WINDOW = 15 * 60
+LOGIN_LOCK_SECONDS = 15 * 60  # ……這個來源鎖 15 分鐘（不像 sleep 會卡住整個網站）
+
+
+def client_ip():
+    """PythonAnywhere 前面有代理伺服器，真正的來源在 X-Real-IP；只有在 WSGI 檔設定 FJ_TRUST_PROXY=1 時才相信它。"""
+    if os.environ.get("FJ_TRUST_PROXY") == "1":
+        real = request.headers.get("X-Real-IP") or request.headers.get("X-Forwarded-For", "").split(",")[0]
+        if real.strip():
+            return real.strip()[:64]
+    return request.remote_addr or "?"
+
+
+_DUMMY_HASH = generate_password_hash("not-a-real-password")
+
+
+def _lock_message(until):
+    minutes = max(1, -(-int(until - time.time()) // 60))
+    return f"登入失敗太多次，請 {minutes} 分鐘後再試。"
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    configured = db.get_setting("password_hash") is not None
+    configured = db.has_users()
     error = None
     if request.method == "POST" and configured:
-        username = request.form.get("username", "").strip()
-        password = request.form.get("password", "")
-        if username == db.get_setting("username") and check_password_hash(db.get_setting("password_hash"), password):
-            session.clear()
-            session["auth"] = True
-            session.permanent = True
-            return redirect(safe_next(url_for("index")))
-        time.sleep(1)  # 拖慢暴力猜密碼
-        error = "帳號或密碼不正確。"
+        ip, now = client_ip(), time.time()
+        locked = db.login_locked_until(ip, now)
+        if locked:
+            error = _lock_message(locked)  # 鎖定中連密碼都不檢查
+        else:
+            user = db.find_user(request.form.get("username", ""))
+            password = request.form.get("password", "")
+            # 帳號不存在也照樣算一次雜湊，回應時間才不會洩漏「有沒有這個帳號」
+            ok = check_password_hash(user["password_hash"] if user else _DUMMY_HASH, password) and user is not None
+            if ok:
+                db.clear_login_failures(ip)
+                session.clear()
+                session["uid"], session["ver"] = user["id"], _session_version(user)
+                session.permanent = True
+                return redirect(safe_next(url_for("index")))
+            left, locked = db.record_login_failure(ip, now, LOGIN_MAX_FAILS, LOGIN_WINDOW, LOGIN_LOCK_SECONDS)
+            if locked:
+                error = _lock_message(locked)
+            elif left <= 2:
+                error = f"帳號或密碼不正確（再錯 {left} 次會暫停登入 15 分鐘）。"
+            else:
+                error = "帳號或密碼不正確。"
+        return render_template("login.html", configured=configured, error=error), 429 if locked else 200
     return render_template("login.html", configured=configured, error=error)
+
+
+@app.route("/account/password", methods=["POST"])
+def change_password():
+    f = request.form
+    back = url_for("settings") + "#account"
+    if not check_password_hash(g.user["password_hash"], f.get("current", "")):
+        flash("目前密碼不正確，沒有更改。", "error")
+    elif len(f.get("new", "")) < 8:
+        flash("新密碼至少 8 個字元。", "error")
+    elif f.get("new") != f.get("confirm"):
+        flash("兩次輸入的新密碼不一樣。", "error")
+    else:
+        db.save_user(g.user["username"], generate_password_hash(f["new"]), now_iso())
+        user = db.get_user(g.user["id"])
+        session["ver"] = _session_version(user)  # 這台裝置保持登入，其他裝置要重新登入
+        flash("已更改密碼。", "ok")
+    return redirect(back)
 
 
 @app.route("/logout", methods=["POST"])
@@ -190,39 +267,138 @@ def index():
     workout = db.day_workout(ts)
     life = db.get_daily(ts)
     latest_weight = conn.execute(
-        "SELECT date, body_weight FROM daily WHERE body_weight IS NOT NULL ORDER BY date DESC LIMIT 1"
+        "SELECT date, body_weight FROM daily WHERE user_id = ? AND body_weight IS NOT NULL"
+        " ORDER BY date DESC LIMIT 1", (db.uid(),)
     ).fetchone()
     recent = conn.execute(
         "SELECT s.date, COUNT(*) AS n_sets, GROUP_CONCAT(DISTINCT e.body_part) AS parts, MAX(s.is_demo) AS demo"
         " FROM sets s JOIN exercises e ON e.id = s.exercise_id"
-        " WHERE s.date < ? GROUP BY s.date ORDER BY s.date DESC LIMIT 4", (ts,)
+        " WHERE s.user_id = ? AND s.date < ? GROUP BY s.date ORDER BY s.date DESC LIMIT 4", (db.uid(), ts)
     ).fetchall()
     est = db.estimate(life["food"]) if life and life["food"] else None
     tg, cmp = goal_check(ts, est)
     return render_template(
         "index.html", workout=workout, total_sets=sum(len(w["sets"]) for w in workout),
-        life=life, m=mascot.weekly_state(conn, t), latest_weight=latest_weight,
+        life=life, m=mascot.weekly_state(conn, t, db.uid()), latest_weight=latest_weight,
         target=db.target_weight(), recent=recent, est=est, tg=tg, cmp=cmp, ref_protein=tg["protein"],
+        rest=db.is_rest_day(ts), prs=db.prs_between((t - timedelta(days=29)).isoformat(), ts)[:5],
     )
 
 
 # ================================================================ 組間記錄
 
+def log_day():
+    """要記哪一天的訓練：網址或表單帶 date 就是補記那天，沒帶、格式錯或未來的日子都當成今天。
+
+    回傳 (日期, 網址要帶的 date)。記今天時後者是 None：頁面開著過了午夜再存，仍會記在真正的今天。
+    """
+    t = today()
+    d = min(parse_day(request.values.get("date"), t), t)
+    return d, (d.isoformat() if d < t else None)
+
+
+def recent_week(t):
+    """最近 7 天（舊 → 新）：每天是「練」「休」還是沒記錄。"""
+    start = (t - timedelta(days=6)).isoformat()
+    trained = db.training_days_between(start, t.isoformat())
+    rest = db.rest_days_between(start, t.isoformat())
+    return [{"date": ds, "trained": ds in trained, "rest": ds in rest and ds not in trained}
+            for ds in day_range(t - timedelta(days=6), t)]
+
+
+def chosen_plan_part(ts):
+    """使用者今天在課表上手動選的部位（只在當天有效）。"""
+    p = session.get("plan")
+    return p.get("part") if isinstance(p, dict) and p.get("date") == ts else None
+
+
+def todays_plan(t, today_workout=None):
+    """今日課表：照「上次練同部位那天」的動作順序，今天做過的打勾。
+
+    部位：手動選的 > 今天已經在練的 > 最久沒練的（胸背腿輪流練時剛好是下一個）。
+    """
+    ts = t.isoformat()
+    history = db.main_parts_by_day(ts)
+    last_by_part = {}
+    for d, p in history.items():
+        last_by_part.setdefault(p, d)
+    today_workout = db.day_workout(ts) if today_workout is None else today_workout
+    chosen, today_part = chosen_plan_part(ts), db.main_part_of(today_workout)
+    if chosen in db.BODY_PARTS:
+        part, source = chosen, "chosen"
+    elif today_part:
+        part, source = today_part, "today"
+    elif last_by_part:
+        part, source = min(last_by_part, key=lambda p: last_by_part[p]), "guess"
+    else:
+        return None  # 完全沒有訓練紀錄
+
+    plan_day = last_by_part.get(part)
+    done_moves = {w["movement"] for w in today_workout}  # 今天換了器材也算做過同一個動作
+    items = []
+    for w in db.day_workout(plan_day) if plan_day else []:
+        working = [s for s in w["sets"] if not s["is_warmup"]] or w["sets"]
+        top = max(working, key=lambda s: (s["weight"], s["reps"]))
+        items.append({
+            "exercise_id": w["exercise_id"], "movement": w["movement"], "equipment": w["equipment"],
+            "done": w["movement"] in done_moves, "next": False,
+            "summary": f"{len(working)} 組・最重 {weight_label(top['weight'], w['per_hand'])} × {top['reps']}",
+        })
+    nxt = next((it for it in items if not it["done"]), None)
+    if nxt:
+        nxt["next"] = True
+    planned = {it["movement"] for it in items}
+    return {
+        "part": part, "source": source, "plan_day": plan_day, "steps": items,
+        "done": sum(it["done"] for it in items),
+        "parts": [bp for bp in db.BODY_PARTS if bp in last_by_part or bp == part],
+        "extra": [w for w in today_workout if w["movement"] not in planned],
+    }
+
+
 @app.route("/log")
 def log_pick():
-    return render_template("log_pick.html", groups=db.grouped_movements(),
-                           todays=db.day_workout(today().isoformat()))
+    d, qd = log_day()
+    ts = d.isoformat()
+    pick = request.args.get("plan")
+    if pick in db.BODY_PARTS:
+        session["plan"] = {"date": ts, "part": pick}
+        return redirect(url_for("log_pick", date=qd) + "#plan")
+    todays = db.day_workout(ts)
+    return render_template("log_pick.html", groups=db.grouped_movements(), todays=todays,
+                           week=recent_week(today()), plan=todays_plan(d, todays), d=d, ds=ts, qd=qd,
+                           rest=db.is_rest_day(ts), prev_day=(d - timedelta(days=1)).isoformat(),
+                           next_day=(d + timedelta(days=1)).isoformat() if qd else None)
+
+
+@app.route("/rest/<day>", methods=["POST"])
+def toggle_rest(day):
+    """標記／取消休息日：刻意沒練，不是忘了記。"""
+    d = parse_day(day) or abort(404)
+    back = safe_next(url_for("log_pick"))
+    if d > today():
+        flash("不能標記未來的日子。", "error")
+        return redirect(back)
+    ds = d.isoformat()
+    on = request.form.get("on") == "1"
+    if on and db.day_workout(ds):
+        flash(f"{month_day_weekday(d)} 已經有訓練紀錄，不能標成休息日。", "error")
+    else:
+        db.set_rest_day(ds, on, now_iso())
+        flash(f"已把 {month_day_weekday(d)} {'標成休息日' if on else '改回未記錄'}。", "ok")
+    return redirect(back)
 
 
 @app.route("/log/<int:ex_id>")
 def log_exercise(ex_id):
     ex = db.get_exercise(ex_id) or abort(404)
-    ts = today().isoformat()
+    d, qd = log_day()
+    ts = d.isoformat()
     variants = db.variants_of(ex["movement"])
     if not any(v["id"] == ex["id"] for v in variants):
         variants = list(variants) + [ex]
     prev_date, prev_sets = db.previous_session(ex_id, ts)
-    today_sets = db.sets_on(ex_id, ts)
+    today_sets = db.mark_prs(ex_id, ts, db.sets_on(ex_id, ts))
 
     # 預填：今天已有就沿用上一組；否則帶入前次第一個正式組，由使用者自行調整
     base = None
@@ -233,16 +409,25 @@ def log_exercise(ex_id):
         base = working[0] if working else prev_sets[0]
     prefill = {"weight": fmt_kg(base["weight"]) if base else "", "reps": base["reps"] if base else ""}
 
+    # 課表上的下一個動作（跳過正在做的這個），做完可以直接點過去
+    plan = todays_plan(d)
+    plan_next = None
+    if plan:
+        plan_next = next((it for it in plan["steps"] if not it["done"] and it["movement"] != ex["movement"]), None)
+
     return render_template(
         "log.html", ex=ex, variants=variants, prev_date=prev_date, prev_sets=prev_sets,
         today_sets=today_sets, prefill=prefill, next_label=next_label(today_sets),
-        back=url_for("log_exercise", ex_id=ex_id),
+        back=url_for("log_exercise", ex_id=ex_id, date=qd), plan=plan, plan_next=plan_next,
+        record=db.personal_record(ex_id), d=d, qd=qd,
     )
 
 
 @app.route("/log/<int:ex_id>/sets", methods=["POST"])
 def add_set(ex_id):
     ex = db.get_exercise(ex_id) or abort(404)
+    d, qd = log_day()
+    here = url_for("log_exercise", ex_id=ex_id, date=qd)
     try:
         weight = parse_number(request.form.get("weight"), 0, 500)
         reps = int((request.form.get("reps") or "").strip())
@@ -253,18 +438,26 @@ def add_set(ex_id):
         if is_fetch():
             return jsonify(ok=False, error=msg), 400
         flash(msg, "error")
-        return redirect(url_for("log_exercise", ex_id=ex_id))
+        return redirect(here)
 
-    ts = today().isoformat()
-    db.add_set(ex_id, ts, weight, reps, request.form.get("is_warmup") == "1",
-               (request.form.get("client_id") or "")[:64], now_iso())
+    ts = d.isoformat()
+    new_id = db.add_set(ex_id, ts, weight, reps, request.form.get("is_warmup") == "1",
+                        (request.form.get("client_id") or "")[:64], now_iso())
+    today_sets = db.mark_prs(ex_id, ts, db.sets_on(ex_id, ts))
+    saved = next((s for s in today_sets if s["id"] == new_id), None)
+    pr = None
+    if saved and saved["pr"] and not qd:  # 補記舊資料不跳「新紀錄」，之後可能早就超過了
+        old = saved["beat"]
+        pr = (f"新紀錄！{weight_label(weight, ex['per_hand'])} × {reps} 下"
+              f"（之前最好 {weight_label(old['weight'], ex['per_hand'])} × {old['reps']}）")
     if is_fetch():
-        today_sets = db.sets_on(ex_id, ts)
-        html = render_template("_today_sets.html", ex=ex, today_sets=today_sets,
-                               back=url_for("log_exercise", ex_id=ex_id))
-        return jsonify(ok=True, html=html, next_label=next_label(today_sets))
+        html = render_template("_today_sets.html", ex=ex, today_sets=today_sets, back=here, qd=qd)
+        return jsonify(ok=True, html=html, next_label=next_label(today_sets), pr=pr)
+    if pr:
+        flash(pr, "ok")
+        return redirect(here)
     flash("已儲存這一組。", "ok")
-    return redirect(url_for("log_exercise", ex_id=ex_id))
+    return redirect(here)
 
 
 @app.route("/sets/<int:set_id>/edit", methods=["GET", "POST"])
@@ -282,8 +475,10 @@ def edit_set(set_id):
             flash("請確認日期、重量（0–500 kg）與次數（1–200 下）。", "error")
             return redirect(url_for("edit_set", set_id=set_id, next=back))
         conn = db.get_db()
-        conn.execute("UPDATE sets SET date = ?, weight = ?, reps = ?, is_warmup = ?, is_demo = 0 WHERE id = ?",
-                     (d.isoformat(), weight, reps, int(request.form.get("is_warmup") == "1"), set_id))
+        conn.execute("UPDATE sets SET date = ?, weight = ?, reps = ?, is_warmup = ?, is_demo = 0"
+                     " WHERE id = ? AND user_id = ?",
+                     (d.isoformat(), weight, reps, int(request.form.get("is_warmup") == "1"), set_id, db.uid()))
+        conn.execute("DELETE FROM rest_days WHERE user_id = ? AND date = ?", (db.uid(), d.isoformat()))  # 挪過去的那天就不是休息日了
         conn.commit()
         flash("已修改。", "ok")
         return redirect(back)
@@ -294,7 +489,7 @@ def edit_set(set_id):
 def delete_set(set_id):
     s = db.get_set(set_id) or abort(404)
     conn = db.get_db()
-    conn.execute("DELETE FROM sets WHERE id = ?", (set_id,))
+    conn.execute("DELETE FROM sets WHERE id = ? AND user_id = ?", (set_id, db.uid()))
     conn.commit()
     flash(f"已刪除 {s['movement']} 的一組紀錄。", "ok")
     return redirect(safe_next(url_for("day_view", day=s["date"])))
@@ -305,6 +500,23 @@ def delete_set(set_id):
 def protein_reference(day):
     """蛋白質參考量 = 最近一次體重 × 每公斤幾克（設定頁可調）；沒有體重就不顯示。"""
     return db.targets_on(day)["protein"]
+
+
+# 簡記頁的分餐欄位：(欄位名稱, 標題, 提示)
+MEAL_FIELDS = [
+    ("breakfast", "早餐", "例：蛋餅、豆漿"),
+    ("lunch", "午餐", "例：雞腿便當"),
+    ("dinner", "晚餐", "例：鍋貼 20 顆、白飯半碗"),
+    ("night", "宵夜", "沒吃就留白"),
+    ("other", "其他（選填）", "點心、飲料、練完的高蛋白"),
+]
+
+
+def meals_from_form(form):
+    if not any(k in form for k in nutrition.MEAL_KEYS) and "food" in form:
+        # 手機上還開著舊版頁面（只有一個飲食欄位）時，依「早餐／午餐…」自動分開
+        return nutrition.split_meals((form.get("food") or "")[:500])
+    return {k: (form.get(k) or "").strip()[:200] for k in nutrition.MEAL_KEYS}
 
 
 def goal_check(ds, est):
@@ -335,13 +547,12 @@ def life():
         except ValueError:
             flash("體重請填 20–300 kg，睡眠請填 0–24 小時；不記得可以留白。", "error")
         else:
-            food = (form.get("food") or "").strip()[:500]
-            db.save_daily(ds, body_weight, sleep_hours, food, now_iso())
+            db.save_daily(ds, body_weight, sleep_hours, meals_from_form(form), now_iso())
             flash(f"已儲存 {month_day_weekday(d)} 的簡記。", "ok")
             return redirect(url_for("life", date=ds))
 
     record = db.get_daily(ds)
-    food_text = form.get("food") if form else (record["food"] if record else "")
+    meals = meals_from_form(form) if form else db.meals_of(record)
     start = t - timedelta(days=13)
     recent_rows = db.daily_between(start.isoformat(), t.isoformat())
     day_targets = goals.targets_by_day(db.goal_profile(), day_range(start, t), db.weights_until(t.isoformat()))
@@ -351,10 +562,12 @@ def life():
         row = recent_rows.get(day)
         e = db.estimate(row["food"]) if row and row["food"] else None
         recent.append((day, row, e, goals.compare(e, day_targets[day], in_progress=i == 0)))
-    est = db.estimate(food_text)
+    est = db.estimate_meals(meals)
     tg, cmp = goal_check(ds, est)
     return render_template(
         "life.html", d=d, ds=ds, record=record, form=form, recent=recent, short=goals.SHORT,
+        meals=meals, meal_fields=MEAL_FIELDS, portion_groups=nutrition.PORTION_GROUPS, oils=nutrition.PORTION_OILS,
+        chips=db.frequent_foods((t - timedelta(days=60)).isoformat(), t.isoformat(), skip_day=ds),
         last_weight=db.latest_body_weight(ds), est=est, tg=tg, cmp=cmp,
         ref_protein=tg["protein"], back=url_for("life", date=ds),
         prev_day=(d - timedelta(days=1)).isoformat(),
@@ -367,7 +580,7 @@ def life():
 def nutrition_preview():
     """輸入飲食時即時試算（尚未儲存）。"""
     ds = min(parse_day(request.form.get("date"), today()), today()).isoformat()
-    est = db.estimate(request.form.get("food", "")[:500])
+    est = db.estimate_meals(meals_from_form(request.form))
     tg, cmp = goal_check(ds, est)
     return render_template("_nutrition.html", est=est, tg=tg, cmp=cmp, ref_protein=tg["protein"],
                            back=url_for("life", date=ds), preview=True)
@@ -377,7 +590,7 @@ def nutrition_preview():
 
 def _food_form(f):
     name = (f.get("name") or "").strip()[:30]
-    unit = (f.get("unit") or "").strip()[:4]
+    unit = nutrition.clean_unit(f.get("unit") or "")[:4]  # 「1碗」→「碗」
     aliases = ",".join(a.strip() for a in re.split(r"[,，、]", f.get("aliases") or "") if a.strip())[:200]
     category = f.get("category") if f.get("category") in nutrition.CATEGORIES else "自訂"
     grams = parse_number(f.get("grams"), 1, 5000)
@@ -486,7 +699,7 @@ def review():
     conn = db.get_db()
     trained = conn.execute(
         "SELECT e.*, MAX(s.date) AS last_date FROM exercises e JOIN sets s ON s.exercise_id = e.id"
-        " GROUP BY e.id ORDER BY last_date DESC, e.id"
+        " WHERE s.user_id = ? GROUP BY e.id ORDER BY last_date DESC, e.id", (db.uid(),)
     ).fetchall()
     ex_id = request.args.get("exercise_id", type=int) or (trained[0]["id"] if trained else None)
     ex = db.get_exercise(ex_id) if ex_id else None
@@ -497,7 +710,8 @@ def review():
 
     if rng == "all":
         first = conn.execute(
-            "SELECT MIN(d) FROM (SELECT MIN(date) AS d FROM sets UNION ALL SELECT MIN(date) FROM daily)"
+            "SELECT MIN(d) FROM (SELECT MIN(date) AS d FROM sets WHERE user_id = ?"
+            " UNION ALL SELECT MIN(date) FROM daily WHERE user_id = ?)", (db.uid(), db.uid())
         ).fetchone()[0]
         start = min(parse_day(first, t), t - timedelta(days=29))
     else:
@@ -510,8 +724,8 @@ def review():
     sessions, points = [], []
     if ex:
         rows = conn.execute(
-            "SELECT * FROM sets WHERE exercise_id = ? AND date BETWEEN ? AND ? ORDER BY date, id",
-            (ex["id"], s, e),
+            "SELECT * FROM sets WHERE user_id = ? AND exercise_id = ? AND date BETWEEN ? AND ? ORDER BY date, id",
+            (db.uid(), ex["id"], s, e),
         ).fetchall()
         by_date = OrderedDict()
         for r in rows:
@@ -538,6 +752,7 @@ def review():
         "weight": sum(1 for r in daily.values() if r["body_weight"] is not None),
         "sleep": sum(1 for r in daily.values() if r["sleep_hours"] is not None),
         "food": sum(1 for r in daily.values() if r["food"]),
+        "rest": len(db.rest_days_between(s, e)),
     }
     # 飲食估算：只平均「有飲食紀錄、且每一項都查得到」的日子，避免漏算的日子把平均拉低
     complete = [est for est in estimates.values() if est["items"] and not est["unknown"]]
@@ -578,7 +793,8 @@ def day_view(day):
     est = db.estimate(life_row["food"]) if life_row and life_row["food"] else None
     _tg, cmp = goal_check(ds, est)
     return render_template(tpl, d=d, ds=ds, workout=workout, life=life_row, focus=focus, est=est, cmp=cmp,
-                           partial=bool(request.args.get("partial")))
+                           partial=bool(request.args.get("partial")), rest=db.is_rest_day(ds),
+                           can_rest=d <= today())
 
 
 # ================================================================ 設定、動作管理、匯出
@@ -626,7 +842,7 @@ def settings():
         food_count=len(db.list_foods()), grouped=grouped, body_parts=db.BODY_PARTS,
         movements=sorted({x["movement"] for x in all_ex}), equipments=sorted({x["equipment"] for x in all_ex}),
         prefill_movement=request.args.get("movement", ""), prefill_body_part=request.args.get("body_part", "胸"),
-        username=db.get_setting("username", ""), site_url=url_for("index", _external=True),
+        username=g.user["username"], site_url=url_for("index", _external=True),
     )
 
 
@@ -686,7 +902,7 @@ def demo_data(action):
         if db.has_demo_data():
             flash("已經有測試資料了。", "error")
         else:
-            n_sets, n_days = demo.seed(db.get_db(), today())
+            n_sets, n_days = demo.seed(db.get_db(), today(), db.uid())
             flash(f"已加入測試資料：{n_sets} 組訓練、{n_days} 天生活簡記。", "ok")
     elif action == "clear":
         db.clear_demo_data()
@@ -705,7 +921,8 @@ def export_csv(kind):
         w.writerow(["日期", "部位", "動作", "器材", "組別", "重量kg", "單手重量", "次數", "熱身", "測試資料", "建立時間"])
         rows = conn.execute(
             "SELECT s.*, e.body_part, e.movement, e.equipment, e.per_hand FROM sets s"
-            " JOIN exercises e ON e.id = s.exercise_id ORDER BY s.date, s.exercise_id, s.id"
+            " JOIN exercises e ON e.id = s.exercise_id WHERE s.user_id = ? ORDER BY s.date, s.exercise_id, s.id",
+            (db.uid(),)
         ).fetchall()
         groups = OrderedDict()
         for r in rows:
@@ -716,27 +933,35 @@ def export_csv(kind):
                             f"{r['weight']:g}", "是" if r["per_hand"] else "", r["reps"],
                             "是" if r["is_warmup"] else "", "是" if r["is_demo"] else "", r["created_at"]])
     elif kind == "daily":
-        w.writerow(["日期", "體重kg", "昨晚睡眠小時", "飲食", "估算熱量kcal", "估算碳水g", "估算蛋白質g",
+        w.writerow(["日期", "休息日", "體重kg", "昨晚睡眠小時", "早餐", "午餐", "晚餐", "宵夜", "其他",
+                    "估算熱量kcal", "估算碳水g", "估算蛋白質g",
                     "估算脂肪g", "未知食物", "方向", "熱量目標kcal", "熱量判斷", "蛋白質目標g", "蛋白質判斷",
                     "測試資料", "更新時間"])
-        rows = conn.execute("SELECT * FROM daily ORDER BY date").fetchall()
+        by_date = {r["date"]: r for r in conn.execute("SELECT * FROM daily WHERE user_id = ?", (db.uid(),))}
+        rest = {r["date"]: r for r in conn.execute("SELECT * FROM rest_days WHERE user_id = ?", (db.uid(),))}
+        days = sorted(set(by_date) | set(rest))  # 只有標休息日、沒寫簡記的日子也要備份
         ts = today().isoformat()
-        day_targets = goals.targets_by_day(db.goal_profile(), [r["date"] for r in rows], db.weights_until(ts))
-        for r in rows:
-            est = db.estimate(r["food"]) if r["food"] else None
+        day_targets = goals.targets_by_day(db.goal_profile(), days, db.weights_until(ts))
+        for day in days:
+            r, rr = by_date.get(day), rest.get(day)
+            meals = db.meals_of(r)
+            est = db.estimate(r["food"]) if r and r["food"] else None
             tot = est["total"] if est and est["items"] else None
-            tg = day_targets[r["date"]]
-            cmp = goals.compare(est, tg, in_progress=r["date"] >= ts)
-            w.writerow([r["date"], fmt_kg(r["body_weight"]), fmt_kg(r["sleep_hours"]), r["food"] or "",
+            tg = day_targets[day]
+            cmp = goals.compare(est, tg, in_progress=day >= ts)
+            demo_flag = (r["is_demo"] if r else 0) or (rr["is_demo"] if rr else 0)
+            w.writerow([day, "是" if rr else "",
+                        fmt_kg(r["body_weight"]) if r else "", fmt_kg(r["sleep_hours"]) if r else "",
+                        *[meals[k] for k in nutrition.MEAL_KEYS],
                         round(tot["kcal"]) if tot else "", round(tot["carb"], 1) if tot else "",
                         round(tot["protein"], 1) if tot else "", round(tot["fat"], 1) if tot else "",
                         "、".join(est["unknown"]) if est else "",
                         tg["mode_label"], tg["kcal"] or "", cmp["kcal"]["text"] if cmp else "",
                         tg["protein"] or "", cmp["protein"]["text"] if cmp else "",
-                        "是" if r["is_demo"] else "", r["updated_at"]])
+                        "是" if demo_flag else "", r["updated_at"] if r else rr["created_at"]])
     else:
         abort(404)
-    filename = f"fitness-{kind}-{today().isoformat()}.csv"
+    filename = f"fitness-{g.user['username']}-{kind}-{today().isoformat()}.csv"
     return Response("﻿" + buf.getvalue(), mimetype="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
@@ -785,30 +1010,86 @@ def plotly_js():
 
 # ================================================================ 管理指令
 
+def _user_option(f):
+    return click.option("--username", prompt="帳號", help="要操作的登入帳號")(f)
+
+
+def _as_user(username):
+    """CLI 指令以某個帳號的身分執行（測試資料只加在那個人身上）。"""
+    user = db.find_user(username)
+    if not user:
+        raise click.UsageError(f"沒有「{username}」這個帳號；用 list-users 看有哪些帳號。")
+    g.user, g.user_id = user, user["id"]
+    return user
+
+
 @app.cli.command("set-password")
-@click.option("--username", prompt="帳號", help="登入帳號")
+@_user_option
 @click.password_option("--password", prompt="密碼", confirmation_prompt="再輸入一次密碼")
 def set_password_command(username, password):
-    """設定（或更改）唯一的登入帳號密碼。"""
+    """新增帳號，或幫已有的帳號換密碼（每個人的紀錄各自分開）。"""
+    username = username.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{2,30}", username):
+        raise click.UsageError("帳號請用 2–30 個英文字母、數字或 _ . -。")
     if len(password) < 8:
         raise click.UsageError("密碼至少 8 個字元。")
-    db.set_setting("username", username.strip())
-    db.set_setting("password_hash", generate_password_hash(password))
-    click.echo(f"已設定帳號「{username.strip()}」。")
+    _uid, created = db.save_user(username, generate_password_hash(password), now_iso())
+    click.echo(f"已新增帳號「{username}」。" if created else f"已更改「{username}」的密碼，其他裝置需要重新登入。")
+
+
+@app.cli.command("list-users")
+def list_users_command():
+    """列出所有帳號。"""
+    users = db.list_users()
+    if not users:
+        click.echo("還沒有帳號，用 set-password 新增。")
+    for u in users:
+        click.echo(f"{u['username']}：{u['n_sets']} 組訓練，最近一次 {u['last_date'] or '—'}")
+
+
+@app.cli.command("delete-user")
+@_user_option
+def delete_user_command(username):
+    """刪除帳號和他所有的紀錄（無法復原，建議先 backup）。"""
+    user = _as_user(username)
+    click.confirm(f"確定要刪除「{user['username']}」和他所有的訓練、簡記紀錄？這無法復原", abort=True)
+    db.delete_user(user["id"])
+    click.echo(f"已刪除帳號「{user['username']}」。")
+
+
+@app.cli.command("unlock")
+def unlock_command():
+    """解除所有登入鎖定（自己打錯密碼被鎖住時用）。"""
+    conn = db.get_db()
+    n = conn.execute("DELETE FROM login_attempts").rowcount
+    conn.commit()
+    click.echo(f"已解除登入鎖定（清除 {n} 筆失敗紀錄）。")
+
+
+@app.cli.command("backup")
+def backup_command():
+    """把資料庫複製到 instance/backups/（保留最近 14 份）。"""
+    import backup
+    path, removed = backup.backup(app.config["DATABASE"])
+    click.echo(f"已備份到 {path}" + (f"；刪除舊備份 {len(removed)} 份" if removed else ""))
 
 
 @app.cli.command("seed-demo")
+@_user_option
 @click.option("--days", default=45, show_default=True, help="往前產生幾天的測試資料")
-def seed_demo_command(days):
-    """加入標記為「測試」的跨月測試資料。"""
+def seed_demo_command(username, days):
+    """幫某個帳號加入標記為「測試」的跨月測試資料。"""
+    user = _as_user(username)
     if db.has_demo_data():
         raise click.UsageError("已經有測試資料，請先執行 clear-demo。")
-    n_sets, n_days = demo.seed(db.get_db(), today(), days)
+    n_sets, n_days = demo.seed(db.get_db(), today(), user["id"], days)
     click.echo(f"已加入 {n_sets} 組訓練、{n_days} 天生活簡記（皆標記為測試資料）。")
 
 
 @app.cli.command("clear-demo")
-def clear_demo_command():
-    """刪除所有測試資料（真實紀錄不受影響）。"""
+@_user_option
+def clear_demo_command(username):
+    """刪除某個帳號的測試資料（真實紀錄不受影響）。"""
+    _as_user(username)
     db.clear_demo_data()
     click.echo("已清除測試資料。")

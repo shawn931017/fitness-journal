@@ -6,6 +6,8 @@
 import random
 from datetime import timedelta
 
+import nutrition
+
 PLAN = {
     0: [("槓鈴臥推", "槓鈴"), ("上斜臥推", "啞鈴"), ("夾胸", "蝴蝶機")],
     2: [("滑輪下拉", "下拉機"), ("坐姿划船", "滑輪"), ("單臂划船", "啞鈴")],
@@ -38,23 +40,27 @@ def _round_to(x, step):
     return round(round(x / step) * step, 2)
 
 
-def seed(conn, today, days=45, rng_seed=20261110):
+def seed(conn, today, user_id, days=45, rng_seed=20261110):
+    u = user_id
     rng = random.Random(rng_seed)
     ex_ids = {(r["movement"], r["equipment"]): (r["id"], r["step"])
               for r in conn.execute("SELECT id, movement, equipment, step FROM exercises")}
-    real_set_days = {r[0] for r in conn.execute("SELECT DISTINCT date FROM sets WHERE is_demo = 0")}
-    real_daily_days = {r[0] for r in conn.execute("SELECT date FROM daily WHERE is_demo = 0")}
+    real_set_days = {r[0] for r in conn.execute("SELECT DISTINCT date FROM sets WHERE user_id = ? AND is_demo = 0", (u,))}
+    real_daily_days = {r[0] for r in conn.execute("SELECT date FROM daily WHERE user_id = ? AND is_demo = 0", (u,))}
 
     state = {k: {"w": w, "r": rng.choice([9, 10])} for k, w in START.items()}
-    set_rows, daily_rows = [], []
+    set_rows, daily_rows, rest_rows = [], [], []
     start = today - timedelta(days=days)
 
     for i in range(days):
         d = start + timedelta(days=i)
         ds = d.isoformat()
 
-        # ---- 訓練
-        if d.weekday() in PLAN and ds not in real_set_days and rng.random() > 0.1:
+        # ---- 訓練；沒練的日子大多標成休息日，少數忘了標
+        trained = d.weekday() in PLAN and ds not in real_set_days and rng.random() > 0.1
+        if not trained and ds not in real_set_days and rng.random() < 0.75:
+            rest_rows.append((ds, f"{ds}T22:00:00+08:00"))
+        if trained:
             minute = 0
             for key in PLAN[d.weekday()]:
                 if key in SWAP and rng.random() < 0.3:
@@ -84,13 +90,18 @@ def seed(conn, today, days=45, rng_seed=20261110):
             sleep = rng.choice([5.5, 6, 6.5, 7, 7, 7.5, 8]) if rng.random() < 0.85 else None
             food = rng.choice(FOODS) if rng.random() < 0.7 else None
             if bw is not None or sleep is not None or food is not None:
-                daily_rows.append((ds, bw, sleep, food, f"{ds}T23:00:00+08:00"))
+                meals = nutrition.split_meals(food)
+                daily_rows.append((ds, bw, sleep, nutrition.combine_meals(meals) or None,
+                                   *[meals[k] or None for k in nutrition.MEAL_KEYS], f"{ds}T23:00:00+08:00"))
 
     conn.executemany(
-        "INSERT INTO sets (exercise_id, date, weight, reps, is_warmup, is_demo, created_at)"
-        " VALUES (?, ?, ?, ?, ?, 1, ?)", set_rows)
+        "INSERT INTO sets (user_id, exercise_id, date, weight, reps, is_warmup, is_demo, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 1, ?)", [(u, *r) for r in set_rows])
     conn.executemany(
-        "INSERT INTO daily (date, body_weight, sleep_hours, food, is_demo, updated_at)"
-        " VALUES (?, ?, ?, ?, 1, ?)", daily_rows)
+        "INSERT INTO daily (user_id, date, body_weight, sleep_hours, food, meal_breakfast, meal_lunch, meal_dinner,"
+        " meal_night, meal_other, is_demo, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+        [(u, *r) for r in daily_rows])
+    conn.executemany("INSERT OR IGNORE INTO rest_days (user_id, date, is_demo, created_at) VALUES (?, ?, 1, ?)",
+                     [(u, *r) for r in rest_rows])
     conn.commit()
     return len(set_rows), len(daily_rows)

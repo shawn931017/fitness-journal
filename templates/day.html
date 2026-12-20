@@ -9,5 +9,6 @@
 <section class="card">
   {% include "_day_detail.html" %}
 </section>
+<p class="center"><a class="btn" href="{{ url_for('log_pick', date=ds) }}">補記這天的訓練</a></p>
 <p class="center"><a class="btn" href="{{ url_for('life', date=ds) }}">補記或修正這天的簡記</a></p>
 {% endblock %}

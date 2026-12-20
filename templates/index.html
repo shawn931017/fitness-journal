@@ -1,15 +1,15 @@
 {% extends "base.html" %}
 {% block content %}
 <header class="page-head">
-  <p class="eyebrow">{{ today_str|mdw }}</p>
+  <p class="eyebrow">{{ today_str|mdw }}{% if me %}・{{ me.username }}{% endif %}</p>
   <h1>健身月記</h1>
 </header>
 
 <section class="status-grid" aria-label="今日是否已記錄">
-  <a class="status {{ 'done' if workout }}" href="{{ url_for('log_pick') }}">
-    <span class="status-dot" aria-hidden="true">{{ '✓' if workout else '' }}</span>
+  <a class="status {{ 'done' if workout }} {{ 'rest' if rest and not workout }}" href="{{ url_for('log_pick') }}">
+    <span class="status-dot" aria-hidden="true">{{ '✓' if workout else ('休' if rest else '') }}</span>
     <span class="status-title">今日訓練</span>
-    <span class="status-sub">{% if workout %}已記錄 {{ workout|length }} 個動作・{{ total_sets }} 組{% else %}尚未記錄{% endif %}</span>
+    <span class="status-sub">{% if workout %}已記錄 {{ workout|length }} 個動作・{{ total_sets }} 組{% elif rest %}休息日{% else %}尚未記錄{% endif %}</span>
   </a>
   <a class="status {{ 'done' if life }}" href="{{ url_for('life') }}">
     <span class="status-dot" aria-hidden="true">{{ '✓' if life else '' }}</span>
@@ -17,6 +17,13 @@
     <span class="status-sub">{% if life %}已記錄{% else %}尚未記錄・睡前填{% endif %}</span>
   </a>
 </section>
+{% if not workout %}
+<form class="rest-toggle" method="post" action="{{ url_for('toggle_rest', day=today_str) }}">
+  <input type="hidden" name="on" value="{{ '0' if rest else '1' }}">
+  <input type="hidden" name="next" value="{{ url_for('index') }}">
+  <button class="link-btn" type="submit">{{ '改回「尚未記錄」' if rest else '今天不練？標成休息日' }}</button>
+</form>
+{% endif %}
 
 <section class="card mascot-card">
   <div class="mascot-art">{{ m.svg|safe }}</div>
@@ -25,7 +32,7 @@
     <p>{{ m.message }}</p>
     {% set pct = [100, (m.points * 10)]|min %}
     <div class="meter" role="img" aria-label="本週 {{ m.points }} 點"><span style="width: {{ pct }}%"></span></div>
-    <p class="muted small">本週 {{ m.points }} 點：訓練 {{ m.train_days }} 天 ×2、簡記 {{ m.life_days }} 天 ×1</p>
+    <p class="muted small">本週 {{ m.points }} 點：訓練 {{ m.train_days }} 天 ×2、簡記 {{ m.life_days }} 天 ×1{% if m.rest_days %}、休息 {{ m.rest_days }} 天{% endif %}</p>
   </div>
 </section>
 
@@ -67,6 +74,21 @@
     <a class="list-item" href="{{ url_for('log_exercise', ex_id=w.exercise_id) }}">
       <span class="li-main">{{ w.movement }}<small>{{ w.equipment }}</small></span>
       <span class="pill">{{ w.sets|length }} 組</span>
+    </a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+{% if prs %}
+<section class="card pr-card">
+  <div class="card-head"><h2>最近的新紀錄</h2><span class="muted small">近 30 天</span></div>
+  <div class="list">
+    {% for p in prs %}
+    <a class="list-item" href="{{ url_for('log_exercise', ex_id=p.exercise_id) }}">
+      <span class="li-main"><span class="pr-badge" aria-hidden="true">PR</span>{{ p.movement }}
+        <small>{{ p.equipment }}・{{ p.weight|wlabel(p.per_hand) }} × {{ p.reps }}（原本 {{ p.beat.weight|wlabel(p.per_hand) }} × {{ p.beat.reps }}）</small></span>
+      <span class="li-side">{{ p.date|ago }}{% if p.is_demo %} <span class="tag">測試</span>{% endif %}</span>
     </a>
     {% endfor %}
   </div>

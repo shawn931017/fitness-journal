@@ -1,7 +1,8 @@
 {% extends "base.html" %}
 {% block title %}{{ ex.movement }}｜健身月記{% endblock %}
 {% block content %}
-<a class="back" href="{{ url_for('log_pick') }}">‹ 選擇動作</a>
+<a class="back" href="{{ url_for('log_pick', date=qd) }}">‹ 選擇動作</a>
+{% if qd %}<p class="backfill-line">正在補記 <strong>{{ d|mdw }}</strong><a href="{{ url_for('log_exercise', ex_id=ex.id) }}">改記今天</a></p>{% endif %}
 <header class="page-head tight">
   <p class="eyebrow">{{ ex.body_part }}</p>
   <h1>{{ ex.movement }}</h1>
@@ -9,7 +10,7 @@
 
 <div class="seg" aria-label="器材">
   {% for v in variants %}
-  <a class="seg-item {{ 'on' if v.id == ex.id }}" href="{{ url_for('log_exercise', ex_id=v.id) }}"
+  <a class="seg-item {{ 'on' if v.id == ex.id }}" href="{{ url_for('log_exercise', ex_id=v.id, date=qd) }}"
      {% if v.id == ex.id %}aria-current="true"{% endif %}>{{ v.equipment }}</a>
   {% endfor %}
   <a class="seg-item add" href="{{ url_for('settings', movement=ex.movement, body_part=ex.body_part) }}#add-exercise"
@@ -34,18 +35,23 @@
   {% else %}
     <p class="first-time"><strong>首次記錄</strong>這台器材還沒有紀錄，這次輸入的重量會成為下次的起點。</p>
   {% endif %}
+  {% if record %}
+    <p class="pr-line"><span class="pr-badge">PR</span>個人紀錄 <strong>{{ record.weight|wlabel(ex.per_hand) }} × {{ record.reps }} 下</strong>
+      <span class="muted small">{{ record.date|mdw }}</span></p>
+  {% endif %}
 </section>
 
 <section class="card today">
   <div class="card-head">
-    <h2>今天</h2>
+    <h2>{{ d|mdw if qd else '今天' }}</h2>
     <a class="small" href="{{ url_for('review', exercise_id=ex.id) }}">看趨勢 ›</a>
   </div>
   <div id="today-sets">{% include "_today_sets.html" %}</div>
 </section>
 
 <form id="set-form" class="card set-form" method="post" action="{{ url_for('add_set', ex_id=ex.id) }}"
-      data-ex="{{ ex.id }}" autocomplete="off">
+      data-ex="{{ ex.id }}" data-day="{{ qd or '' }}" autocomplete="off">
+  {% if qd %}<input type="hidden" name="date" value="{{ qd }}">{% endif %}
   <div class="form-head">
     <h2 id="next-label">{{ next_label }}</h2>
     <label class="toggle"><input type="checkbox" name="is_warmup" value="1"><span>熱身組</span></label>
@@ -72,6 +78,18 @@
   <input type="hidden" name="client_id" value="">
   <div id="save-status" class="save-status" role="status" aria-live="polite"></div>
   <button class="btn btn-primary btn-big btn-block" type="submit" id="save-btn">儲存這一組</button>
-  <p class="hint">存完數值會保留，下一組一樣就直接再按一次。</p>
+  <p class="hint">存完數值會保留，下一組一樣就直接再按一次。{{ '補記不會開始休息倒數。' if qd else '存完會自動開始組間休息倒數。' }}</p>
 </form>
+
+{% if plan and plan.steps %}
+<a class="card plan-next" href="{{ url_for('log_exercise', ex_id=plan_next.exercise_id, date=qd) if plan_next else url_for('log_pick', date=qd) + '#plan' }}">
+  <span class="muted small">{{ plan.part }}日課表 {{ plan.done }}/{{ plan.steps|length }}</span>
+  {% if plan_next %}
+  <span class="pn-main">下一個：{{ plan_next.movement }}<small>{{ plan_next.equipment }}・上次 {{ plan_next.summary }}</small></span>
+  {% else %}
+  <span class="pn-main">課表上的其他動作都做過了<small>回到選擇動作</small></span>
+  {% endif %}
+  <span class="pn-go" aria-hidden="true">›</span>
+</a>
+{% endif %}
 {% endblock %}

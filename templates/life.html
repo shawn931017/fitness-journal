@@ -42,10 +42,52 @@
     <p class="hint">睡眠記在起床日：{{ d|mdw }} 這格填的是前一晚睡了多久。</p>
   </div>
 
-  <label class="field"><span>今天吃了什麼</span>
-    <textarea name="food" rows="3" maxlength="500" data-nutrition-preview="{{ url_for('nutrition_preview') }}"
-      placeholder="例：早餐蛋餅、午餐雞腿便當、晚餐鍋貼 20 顆、高蛋白一杯">{{ v.food if form else (record.food or '' if record else '') }}</textarea></label>
-  <p class="hint">用頓號或逗號分開，數量寫在後面（鍋貼 20 顆、白飯半碗）或前面（兩碗白飯）都可以。</p>
+  <fieldset class="meals" data-nutrition-preview="{{ url_for('nutrition_preview') }}">
+    <legend>今天吃了什麼</legend>
+    {% for key, label, hint in meal_fields %}
+    <label class="meal-field {{ 'meal-optional' if key == 'other' }}">
+      <span>{{ label }}</span>
+      <input name="{{ key }}" type="text" maxlength="200" value="{{ meals[key] }}" placeholder="{{ hint }}" autocomplete="off">
+    </label>
+    {% if chips[key] %}
+    <div class="food-chips" data-for="{{ key }}" aria-label="{{ label }}常吃">
+      {% for f in chips[key] %}<button type="button" class="food-chip" data-food="{{ f }}">＋{{ f }}</button>{% endfor %}
+    </div>
+    {% endif %}
+    {% endfor %}
+  </fieldset>
+  <p class="hint">同一餐吃好幾樣用頓號分開；數量寫在後面（鍋貼 20 顆、白飯半碗）或前面（兩碗白飯）都可以。沒吃的那餐留白。</p>
+  <button type="button" class="btn btn-block" id="portion-open" aria-expanded="false" aria-controls="portion-panel">說不出菜名？用份量估</button>
+  <div id="portion-panel" class="portion" hidden>
+    <p class="portion-title" id="portion-title">用份量估</p>
+    <p class="hint">家裡煮的、沒吃過的都可以用。大概就好，已經認得的菜不用再填。</p>
+    <div class="portion-meals" role="group" aria-label="加到哪一餐">
+      {% for key, label, hint in meal_fields %}<button type="button" data-meal="{{ key }}" aria-pressed="{{ 'true' if key == 'dinner' else 'false' }}">{{ label|replace('（選填）', '') }}</button>{% endfor %}
+    </div>
+    {% for group, rows in portion_groups %}
+    <p class="portion-group">{{ group }}</p>
+    {% for name, label, unit, hint, step in rows %}
+    {% set amount = '半' if step == 0.5 else step|int %}
+    <div class="portion-row" data-food="{{ name }}" data-unit="{{ unit }}">
+      <span class="portion-name">{{ label }}{% if hint %}<small>{{ hint }}</small>{% endif %}</span>
+      <button type="button" data-portion-step="-{{ step }}" aria-label="{{ label }}減{{ amount }}{{ unit }}">−</button>
+      <output>0</output><span class="portion-unit">{{ unit }}</span>
+      <button type="button" data-portion-step="{{ step }}" aria-label="{{ label }}加{{ amount }}{{ unit }}">＋</button>
+    </div>
+    {% endfor %}
+    {% endfor %}
+    <div class="portion-oil">
+      <span class="portion-name">整餐用油</span>
+      <div class="portion-meals" role="group" aria-label="整餐用油">
+        {% for label, spoons in oils %}<button type="button" data-oil="{{ spoons }}" aria-pressed="{{ 'true' if label == '一般' else 'false' }}">{{ label }}</button>{% endfor %}
+      </div>
+    </div>
+    <p class="portion-msg" id="portion-msg" role="status"></p>
+    <div class="portion-actions">
+      <button type="button" class="btn" id="portion-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="portion-add" disabled>加到晚餐</button>
+    </div>
+  </div>
   <div id="nutrition-preview">{% include "_nutrition.html" %}</div>
 
   <button class="btn btn-primary btn-big btn-block" type="submit">儲存</button>

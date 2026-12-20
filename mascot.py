@@ -4,6 +4,7 @@
   - 本週（週一起算）每個有訓練紀錄的日子 +2 點
   - 每個有生活簡記（體重、睡眠或飲食任一項）的日子 +1 點
   - 連續 3 天（含今天）都沒有任何紀錄 → 顯示想睡的樣子
+  - 標記為「休息日」不加點數，但算有記錄（照計畫休息不該讓小鈴變累）
 """
 from datetime import timedelta
 
@@ -24,14 +25,17 @@ ORANGE = "#d9822b"
 INK = "#1f2a27"
 
 
-def weekly_state(conn, today):
+def weekly_state(conn, today, user_id):
+    u = user_id
     monday = today - timedelta(days=today.weekday())
     start, end = monday.isoformat(), today.isoformat()
     train_days = {r[0] for r in conn.execute(
-        "SELECT DISTINCT date FROM sets WHERE date BETWEEN ? AND ?", (start, end))}
+        "SELECT DISTINCT date FROM sets WHERE user_id = ? AND date BETWEEN ? AND ?", (u, start, end))}
     life_days = {r[0] for r in conn.execute(
-        "SELECT date FROM daily WHERE date BETWEEN ? AND ?"
-        " AND (body_weight IS NOT NULL OR sleep_hours IS NOT NULL OR food IS NOT NULL)", (start, end))}
+        "SELECT date FROM daily WHERE user_id = ? AND date BETWEEN ? AND ?"
+        " AND (body_weight IS NOT NULL OR sleep_hours IS NOT NULL OR food IS NOT NULL)", (u, start, end))}
+    rest_days = {r[0] for r in conn.execute(
+        "SELECT date FROM rest_days WHERE user_id = ? AND date BETWEEN ? AND ?", (u, start, end))} - train_days
     points = TRAIN_POINTS * len(train_days) + LIFE_POINTS * len(life_days)
 
     stage = 0
@@ -41,7 +45,9 @@ def weekly_state(conn, today):
     next_at = STAGES[stage + 1][0] if stage + 1 < len(STAGES) else None
 
     last = conn.execute(
-        "SELECT MAX(d) FROM (SELECT MAX(date) AS d FROM sets UNION ALL SELECT MAX(date) FROM daily)"
+        "SELECT MAX(d) FROM (SELECT MAX(date) AS d FROM sets WHERE user_id = ?"
+        " UNION ALL SELECT MAX(date) FROM daily WHERE user_id = ?"
+        " UNION ALL SELECT MAX(date) FROM rest_days WHERE user_id = ?)", (u, u, u)
     ).fetchone()[0]
     tired = bool(last) and last <= (today - timedelta(days=TIRED_AFTER_DAYS)).isoformat()
 
@@ -60,6 +66,7 @@ def weekly_state(conn, today):
         "points": points,
         "train_days": len(train_days),
         "life_days": len(life_days),
+        "rest_days": len(rest_days),
         "next_at": next_at,
         "tired": tired,
         "message": message,

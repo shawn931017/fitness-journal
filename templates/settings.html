@@ -135,10 +135,21 @@
   </ol>
 </section>
 
-<section class="card">
+<section class="card anchor" id="account">
   <h2>帳號</h2>
   <p>目前登入：<strong>{{ username }}</strong></p>
-  <p class="muted small">更改密碼請在主機終端機執行 <code>python -m flask --app app set-password</code>。</p>
+  <p class="muted small">每個帳號的訓練、簡記、休息日和目標各自分開；動作清單和食物表大家共用（新增的食物、器材別人也看得到）。</p>
+  <form method="post" action="{{ url_for('change_password') }}" class="pw-form" autocomplete="off">
+    <h3>更改密碼</h3>
+    <label class="field"><span>目前密碼</span>
+      <input name="current" type="password" autocomplete="current-password" required></label>
+    <label class="field"><span>新密碼（至少 8 碼）</span>
+      <input name="new" type="password" autocomplete="new-password" minlength="8" required></label>
+    <label class="field"><span>再輸入一次新密碼</span>
+      <input name="confirm" type="password" autocomplete="new-password" minlength="8" required></label>
+    <button class="btn btn-block" type="submit">更改密碼</button>
+    <p class="muted small">改完後，其他手機或電腦上的登入會失效，要用新密碼重新登入。</p>
+  </form>
   <form method="post" action="{{ url_for('logout') }}"><button class="btn" type="submit">登出</button></form>
 </section>
 {% endblock %}

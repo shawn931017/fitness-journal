@@ -6,12 +6,92 @@
   <p class="muted">點進去會先看到同一台器材上次的每一組。</p>
 </header>
 
+<div class="date-nav">
+  <a class="btn" href="{{ url_for('log_pick', date=prev_day) }}" aria-label="前一天">‹</a>
+  <form method="get" action="{{ url_for('log_pick') }}">
+    <input type="date" name="date" value="{{ ds }}" max="{{ today_str }}" onchange="this.form.submit()" aria-label="要記哪一天的訓練">
+  </form>
+  {% if next_day %}<a class="btn" href="{{ url_for('log_pick', date=next_day) }}" aria-label="後一天">›</a>
+  {% else %}<span class="btn disabled" aria-hidden="true">›</span>{% endif %}
+</div>
+{% if qd %}
+<section class="card backfill">
+  <p><strong>正在補記 {{ d|mdw }}</strong>選好動作後，每一組都會記在這一天。</p>
+  <div class="backfill-actions">
+    {% if not todays %}
+    <form method="post" action="{{ url_for('toggle_rest', day=ds) }}">
+      <input type="hidden" name="on" value="{{ '0' if rest else '1' }}">
+      <input type="hidden" name="next" value="{{ url_for('log_pick', date=qd) }}">
+      <button class="btn btn-small" type="submit">{{ '取消休息日' if rest else '這天是休息日' }}</button>
+    </form>
+    {% endif %}
+    <a class="btn btn-small" href="{{ url_for('log_pick') }}">回到今天</a>
+  </div>
+</section>
+{% else %}
+<p class="center muted small">要補記前幾天的訓練，按 ‹ 或點日期。</p>
+{% endif %}
+{% set this_day = '這天' if qd else '今天' %}
+
+{% if plan %}
+<section id="plan" class="card plan anchor" aria-label="{{ '當天' if qd else '今日' }}課表">
+  <div class="card-head">
+    <h2>{{ '當天' if qd else '今日' }}課表<small>{{ plan.part }}日</small></h2>
+    {% if plan.steps %}<span class="pill">{{ plan.done }}/{{ plan.steps|length }}</span>{% endif %}
+  </div>
+  {% if plan.parts|length > 1 %}
+  <nav class="plan-parts" aria-label="換部位">
+    {% for p in plan.parts %}
+    <a class="chip {{ 'on' if p == plan.part }}" href="{{ url_for('log_pick', plan=p, date=qd) }}"
+       {% if p == plan.part %}aria-current="true"{% endif %}>{{ p }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+  {% if plan.steps %}
+    <p class="muted small plan-note">照上次{{ plan.part }}日（{{ plan.plan_day|mdw }}）的順序
+      {%- if plan.source == 'guess' %}；{{ plan.part }}最久沒練，猜{{ this_day }}練{{ plan.part }}，不對就點上面換{% endif %}。</p>
+    <ol class="plan-list">
+      {% for it in plan.steps %}
+      <li class="{{ 'done' if it.done }}{{ ' next' if it.next }}">
+        <a href="{{ url_for('log_exercise', ex_id=it.exercise_id, date=qd) }}">
+          <span class="pl-mark" aria-hidden="true">{{ '✓' if it.done else loop.index }}</span>
+          <span class="li-main">{{ it.movement }}<small>{{ it.equipment }}・上次 {{ it.summary }}</small></span>
+          {% if it.next %}<span class="pill">下一個</span>{% elif it.done %}<span class="sr-only">已完成</span>{% endif %}
+        </a>
+      </li>
+      {% endfor %}
+    </ol>
+    {% if plan.done == plan.steps|length %}<p class="plan-finish">課表都完成了，辛苦了！</p>{% endif %}
+    {% if plan.extra %}<p class="muted small">{{ this_day }}另外做了：{{ plan.extra|map(attribute='movement')|join('、') }}</p>{% endif %}
+  {% else %}
+    <p class="muted">還沒有練{{ plan.part }}的紀錄，{{ this_day }}做的順序就會變成下次的{{ plan.part }}日課表。</p>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="card week-strip" aria-label="最近 7 天">
+  <div class="card-head"><h2>最近 7 天</h2><span class="muted small">點沒記到的日子可以補記</span></div>
+  <div class="days">
+    {% for day in week %}
+      {% if day.trained %}
+      <a class="day trained{{ ' sel' if day.date == qd }}" href="{{ url_for('day_view', day=day.date) }}" title="{{ day.date|mdw }} 有訓練">
+        <span class="d-wd">{{ day.date|wd }}</span><b>練</b><small>{{ day.date|md }}</small></a>
+      {% else %}
+      <a class="day {{ 'rest' if day.rest else 'empty' }}{{ ' sel' if day.date == qd }}"
+         href="{{ url_for('log_pick', date=day.date if day.date != today_str else none) }}"
+         title="{{ day.date|mdw }}：{{ '休息日' if day.rest else '沒有紀錄' }}，點一下補記或修改">
+        <span class="d-wd">{{ day.date|wd }}</span><b>{{ '休' if day.rest else '—' }}</b><small>{{ day.date|md }}</small></a>
+      {% endif %}
+    {% endfor %}
+  </div>
+</section>
+
 {% if todays %}
 <section>
-  <h2 class="section-title">今天做過</h2>
+  <h2 class="section-title">{{ this_day }}做過</h2>
   <div class="list card flush">
     {% for w in todays %}
-    <a class="list-item" href="{{ url_for('log_exercise', ex_id=w.exercise_id) }}">
+    <a class="list-item" href="{{ url_for('log_exercise', ex_id=w.exercise_id, date=qd) }}">
       <span class="li-main">{{ w.movement }}<small>{{ w.equipment }}</small></span>
       <span class="pill">{{ w.sets|length }} 組</span>
     </a>
@@ -29,7 +109,7 @@
   <h2 class="section-title">{{ bp }}</h2>
   <div class="list card flush">
     {% for mv in mvs %}
-    <a class="list-item" href="{{ url_for('log_exercise', ex_id=mv.default_id) }}">
+    <a class="list-item" href="{{ url_for('log_exercise', ex_id=mv.default_id, date=qd) }}">
       <span class="li-main">{{ mv.movement }}<small>{{ mv.variants|map(attribute='equipment')|join('・') }}</small></span>
       <span class="li-side">{{ mv.last_date|ago if mv.last_date else '尚無紀錄' }}</span>
     </a>

@@ -117,7 +117,7 @@
     <div><strong>{{ stats.sleep }}</strong><span>天有睡眠</span></div>
     <div><strong>{{ stats.food }}</strong><span>天有飲食</span></div>
   </div>
-  <p class="muted small">期間共 {{ stats.days }} 天{{ '；訓練次數只算目前選的動作' if ex }}；沒有紀錄的日子視為未知。</p>
+  <p class="muted small">期間共 {{ stats.days }} 天{{ '；訓練次數只算目前選的動作' if ex }}{% if stats.rest %}；另有 {{ stats.rest }} 天標記為休息日{% endif %}；沒有紀錄的日子視為未知。</p>
 </section>
 
 {% if sessions %}
